@@ -120,21 +120,40 @@ private:
     RegimeMetrics m_currentMetrics;
     datetime m_regimeStartTime;
     int m_barsInRegime;
-    
+
     // Historial
     RegimeHistory m_history[];
     int m_historyCount;
-    
+
     // Parámetros optimizados por régimen
     RegimeParameters m_parameters[8]; // Para cada ENUM_MARKET_REGIME
-    
+
     // Referencias
     EpisodicMemorySystem* m_episodicMemory;
     MetaLearningSystem* m_metaLearning;
-    
+
     // Configuración
     int m_lookbackPeriod;
     double m_transitionThreshold;
+
+    // ============================================================================
+    // CORRECCIÓN PROBLEMA #3: Régimen errático
+    // NUEVAS variables para histéresis, confirmación y tiempo mínimo
+    // ============================================================================
+    double m_regimeHysteresis;           // Banda de histéresis (15%)
+    int m_confirmationBars;              // Barras necesarias para confirmar (5)
+    int m_minTimeBetweenChanges;         // Tiempo mínimo en segundos (900)
+    datetime m_lastRegimeChange;         // Última vez que cambió el régimen
+
+    // Estado de confirmación
+    ENUM_MARKET_REGIME m_candidateRegime;  // Régimen candidato
+    int m_confirmationCount;                // Contador de confirmación
+
+    // Métricas suavizadas con EMA
+    double m_smoothedTrend;              // Tendencia suavizada
+    double m_smoothedVolatility;         // Volatilidad suavizada
+    double m_emaAlphaTrend;              // Alpha para EMA de tendencia (0.3)
+    double m_emaAlphaVolatility;         // Alpha para EMA de volatilidad (0.2)
     
 public:
     // Constructor
@@ -147,7 +166,23 @@ public:
         m_historyCount = 0;
         m_lookbackPeriod = 100;
         m_transitionThreshold = 0.7;
-        
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #3: Régimen errático - Inicializar nuevas variables
+        // ============================================================================
+        m_regimeHysteresis = 0.15;           // 15% de banda muerta
+        m_confirmationBars = 5;              // Requiere 5 barras consecutivas
+        m_minTimeBetweenChanges = 900;       // 15 minutos = 900 segundos
+        m_lastRegimeChange = 0;
+
+        m_candidateRegime = REGIME_RANGING;
+        m_confirmationCount = 0;
+
+        m_smoothedTrend = 0.0;
+        m_smoothedVolatility = 1.0;
+        m_emaAlphaTrend = 0.3;               // 30% nuevo, 70% histórico
+        m_emaAlphaVolatility = 0.2;          // 20% nuevo, 80% histórico
+
         ArrayResize(m_history, 1000);
         InitializeDefaultParameters();
     }
@@ -175,28 +210,100 @@ public:
     {
         // Calcular métricas actuales
         CalculateCurrentMetrics();
-        
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #3: Régimen errático
+        // NUEVA LÓGICA: Histéresis + Confirmación de 5 barras + Tiempo mínimo
+        // ============================================================================
+
         // Determinar régimen basado en métricas
         ENUM_MARKET_REGIME detectedRegime = ClassifyRegime(m_currentMetrics);
-        
-        // Verificar si hay cambio de régimen
+
+        // PASO 1: Verificar tiempo mínimo entre cambios
+        datetime now = TimeCurrent();
+        int elapsed = (int)(now - m_lastRegimeChange);
+
+        if(detectedRegime != m_currentRegime && elapsed < m_minTimeBetweenChanges)
+        {
+            // Demasiado pronto para cambiar, mantener régimen actual
+            m_barsInRegime++;
+            return;
+        }
+
+        // PASO 2: Sistema de confirmación de barras consecutivas
         if(detectedRegime != m_currentRegime)
         {
-            double confidence = CalculateRegimeConfidence(detectedRegime);
-            
-            if(confidence > m_transitionThreshold)
+            // Régimen diferente detectado
+            if(detectedRegime == m_candidateRegime)
             {
-                // Cambio de régimen confirmado
-                OnRegimeChange(m_currentRegime, detectedRegime);
-                m_previousRegime = m_currentRegime;
-                m_currentRegime = detectedRegime;
-                m_regimeStartTime = TimeCurrent();
-                m_barsInRegime = 0;
+                // Mismo candidato que la última vez, incrementar confirmación
+                m_confirmationCount++;
+
+                Print("Confirmando régimen ", EnumToString(detectedRegime),
+                      " (", m_confirmationCount, "/", m_confirmationBars, ")");
+
+                // PASO 3: Verificar si se alcanzó la confirmación necesaria
+                if(m_confirmationCount >= m_confirmationBars)
+                {
+                    // PASO 4: Aplicar histéresis para evitar rebotes
+                    double confidence = CalculateRegimeConfidence(detectedRegime);
+
+                    // Aumentar umbral de confianza según histéresis
+                    double adjustedThreshold = m_transitionThreshold * (1.0 + m_regimeHysteresis);
+
+                    if(confidence > adjustedThreshold)
+                    {
+                        // Cambio de régimen CONFIRMADO
+                        Print("=== CAMBIO DE RÉGIMEN CONFIRMADO ===");
+                        Print("De: ", EnumToString(m_currentRegime),
+                              " → A: ", EnumToString(detectedRegime));
+                        Print("Confidence: ", DoubleToString(confidence, 3),
+                              " > Threshold: ", DoubleToString(adjustedThreshold, 3));
+                        Print("Duración régimen anterior: ", m_barsInRegime, " barras, ",
+                              (int)(now - m_regimeStartTime), " segundos");
+
+                        OnRegimeChange(m_currentRegime, detectedRegime);
+                        m_previousRegime = m_currentRegime;
+                        m_currentRegime = detectedRegime;
+                        m_regimeStartTime = now;
+                        m_lastRegimeChange = now;
+                        m_barsInRegime = 0;
+
+                        // Reset confirmación
+                        m_candidateRegime = detectedRegime;
+                        m_confirmationCount = 0;
+                    }
+                    else
+                    {
+                        // No pasó la histéresis, reset
+                        Print("Régimen rechazado por histéresis (Conf: ",
+                              DoubleToString(confidence, 3), " < ",
+                              DoubleToString(adjustedThreshold, 3), ")");
+                        m_confirmationCount = 0;
+                        m_candidateRegime = m_currentRegime;
+                    }
+                }
+            }
+            else
+            {
+                // Nuevo candidato diferente, reiniciar confirmación
+                m_candidateRegime = detectedRegime;
+                m_confirmationCount = 1;
+                Print("Nuevo candidato de régimen: ", EnumToString(detectedRegime),
+                      " (1/", m_confirmationBars, ")");
             }
         }
         else
         {
+            // Régimen sigue siendo el mismo, incrementar duración
             m_barsInRegime++;
+
+            // Reset candidato si estábamos confirmando otro
+            if(m_candidateRegime != m_currentRegime)
+            {
+                m_candidateRegime = m_currentRegime;
+                m_confirmationCount = 0;
+            }
         }
     }
     
@@ -357,30 +464,56 @@ trendConvergence = sameSign / 3.0;
 
 // Combinar tendencias con pesos con pesos
         trendStrength = shortTrend * 0.5 + mediumTrend * 0.3 + longTrend * 0.2;
-        
+
         // NUEVO: Ajustar por convergencia
         trendStrength *= (1.0 + MathAbs(trendConvergence) * 0.3);
-        
-        m_currentMetrics.trendStrength = MathTanh(trendStrength); // Normalizar a [-1, 1]
-        
+
+        trendStrength = MathTanh(trendStrength); // Normalizar a [-1, 1]
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #3: Régimen errático - Suavizado EMA de tendencia
+        // ============================================================================
+        if(m_smoothedTrend == 0.0 && m_barsInRegime == 0) {
+            // Primera inicialización
+            m_smoothedTrend = trendStrength;
+        } else {
+            // Aplicar EMA: nuevo_valor = alpha * valor_actual + (1-alpha) * valor_anterior
+            m_smoothedTrend = m_emaAlphaTrend * trendStrength + (1.0 - m_emaAlphaTrend) * m_smoothedTrend;
+        }
+
+        m_currentMetrics.trendStrength = m_smoothedTrend; // Usar valor suavizado
+
         // 2. MEJORADO: Calcular volatilidad con análisis multidimensional
         double currentATR = CalculateATR(high, low, close, 14);
-        
+
         // NUEVO: Volatilidad histórica adaptativa
         double historicalVol = CalculateHistoricalVolatility(close, 20);
         double realizedVol = CalculateRealizedVolatility(high, low, close, 20);
-        
+
         // NUEVO: Ratio de expansión/contracción de volatilidad
         double volExpansion = 0.0;
         double atrShort = CalculateATR(high, low, close, 5);
         double atrLong = CalculateATR(high, low, close, 20);
-        
+
         if(atrLong > 0)
             volExpansion = atrShort / atrLong;
-        
+
         // Combinar métricas de volatilidad
-        m_currentMetrics.volatility = (currentATR / close[0]) * 100; // Como porcentaje del precio
-        
+        double rawVolatility = (currentATR / close[0]) * 100; // Como porcentaje del precio
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #3: Régimen errático - Suavizado EMA de volatilidad
+        // ============================================================================
+        if(m_smoothedVolatility == 1.0 && m_barsInRegime == 0) {
+            // Primera inicialización
+            m_smoothedVolatility = rawVolatility;
+        } else {
+            // Aplicar EMA
+            m_smoothedVolatility = m_emaAlphaVolatility * rawVolatility + (1.0 - m_emaAlphaVolatility) * m_smoothedVolatility;
+        }
+
+        m_currentMetrics.volatility = m_smoothedVolatility; // Usar valor suavizado
+
         // NUEVO: Guardar ratio de expansión para análisis
         m_currentMetrics.volatilityExpansion = volExpansion;
         

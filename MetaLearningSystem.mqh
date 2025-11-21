@@ -3757,14 +3757,31 @@ public:
         m_totalTrades = 0;
         m_lastTradeWasWin = false;
         m_recentPerformanceEMA = 0.5;
-        
+
         // Inicializar nombres de agentes (compatibilidad con TradingStrategy)
         m_agentNames[0] = "S/R";
         m_agentNames[1] = "ML";
         m_agentNames[2] = "Momentum";
         m_agentNames[3] = "RSI";
         m_agentNames[4] = "Volume";
-        
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #2: ML sin trades - Constructor inicializar weight=1.0
+        // ANTES: m_agentStats no se inicializaban explícitamente (peso podía ser 0)
+        // AHORA: Inicializar todos los agentes con weight=1.0 para permitir exploración
+        // ============================================================================
+        for(int i = 0; i < QUANTUM_MAX_AGENTS; i++) {
+            m_agentStats[i].trades = 0;
+            m_agentStats[i].wins = 0;
+            m_agentStats[i].consecutive_wins = 0;
+            m_agentStats[i].consecutive_losses = 0;
+            m_agentStats[i].total_profit = 0.0;
+            m_agentStats[i].weight = 1.0;  // CRÍTICO: Peso inicial 1.0
+            m_agentStats[i].penalty_factor = 1.0;
+            m_agentStats[i].has_veto = false;
+            m_agentStats[i].privilege_level = 0;
+        }
+
         // Umbrales corregidos (más estrictos)
         m_minSenior = 0.55;
         m_minMaster = 0.60;
@@ -3773,7 +3790,7 @@ public:
         m_consensus_counter = 1;
         m_vetoThreshold = 1.15;
         m_symbol = "";
-        
+
         // === NUEVO: Inicializar Sistema de Patrones de Error ===
         m_errorPatternCount = 0;
         m_minConfidenceForPenalize = 0.5;
@@ -3786,12 +3803,12 @@ public:
         m_errorExpirationSec = 86400 * 3;  // 3 días
         m_severityScaleFactor = 0.5;
         m_recoveryRate = 0.05;
-        
+
         // Inicializar EMA para win rates
         for(int i = 0; i < QUANTUM_MAX_AGENTS; i++) {
             m_agentWinRateEMA[i] = 0.5;
         }
-        
+
         // Inicializar patrones de error
         for(int i = 0; i < 50; i++) {
             m_errorPatterns[i].Initialize();
@@ -3902,9 +3919,14 @@ double GetAgentWeight(int agent_id) {
     }
 
     double GetAgentWinRate(int agent_id) {
-        if(agent_id < 0 || agent_id >= QUANTUM_MAX_AGENTS) return 0.0;
-        return (m_agentStats[agent_id].trades > 0 ? 
-               (double)m_agentStats[agent_id].wins / (double)m_agentStats[agent_id].trades : 0.0);
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #2: ML sin trades
+        // ANTES: Retornaba 0.0 cuando trades=0, causando peso=0 y nunca ejecuta
+        // AHORA: Retorna 0.5 (neutral) cuando trades=0 para permitir exploración
+        // ============================================================================
+        if(agent_id < 0 || agent_id >= QUANTUM_MAX_AGENTS) return 0.5;
+        return (m_agentStats[agent_id].trades > 0 ?
+               (double)m_agentStats[agent_id].wins / (double)m_agentStats[agent_id].trades : 0.5);
     }
 
     string GetAgentPrivilegeLevel(int agent_id) {
@@ -4303,7 +4325,52 @@ double GetAgentWeight(int agent_id) {
 
     // Overloads to match existing calls in other modules
     double EvaluateDecisionWithContributors(bool success, double reward, bool &contributors[]) {
-        return reward; 
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #1: Métricas no se propagan desde VotingStatistics
+        // ANTES: Solo retornaba reward sin actualizar métricas
+        // AHORA: Convierte bool[] a double[] ponderado y llama a LearnFromResult
+        // ============================================================================
+
+        // Convertir bool[] a array de contribuciones double[]
+        int n = ArraySize(contributors);
+        if(n > QUANTUM_MAX_AGENTS) n = QUANTUM_MAX_AGENTS;
+
+        double contributionsDouble[5];
+        double totalWeight = 0.0;
+
+        // Calcular contribuciones ponderadas por peso del agente
+        for(int i = 0; i < n; i++) {
+            if(contributors[i]) {
+                double agentWeight = GetAgentWeight(i);
+                contributionsDouble[i] = agentWeight;
+                totalWeight += agentWeight;
+            } else {
+                contributionsDouble[i] = 0.0;
+            }
+        }
+
+        // Normalizar para que sumen 1.0
+        if(totalWeight > 0.0001) {
+            for(int i = 0; i < n; i++) {
+                contributionsDouble[i] = contributionsDouble[i] / totalWeight;
+            }
+        } else {
+            // Si ningún agente tiene peso, distribuir uniformemente
+            int activeCount = 0;
+            for(int i = 0; i < n; i++) {
+                if(contributors[i]) activeCount++;
+            }
+            if(activeCount > 0) {
+                for(int i = 0; i < n; i++) {
+                    contributionsDouble[i] = contributors[i] ? (1.0 / activeCount) : 0.0;
+                }
+            }
+        }
+
+        // Llamar a LearnFromResult para actualizar métricas
+        LearnFromResult(success, reward, contributionsDouble, n, "consensus", 0);
+
+        return reward;
     }
 
     double EvaluateDecisionWithContributors(double &contributors[], int n, double extra) { 

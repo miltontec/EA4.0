@@ -978,21 +978,76 @@ public:
     {
         if(success)
             m_successfulDecisions++;
-        
-        // NUEVO: Evaluar decisión en MetaLearning
-        bool agentVoted[5];
-        for(int k=0;k<5;k++) agentVoted[k] = m_agents[k].hasVoted;
-        // repartir profit entre contribuidores reales
-        int contributors=0; 
-        for(int kk=0; kk<5; kk++){ 
-            if(agentVoted[kk]) contributors++; 
+
+        // ============================================================================
+        // CORRECCIÓN PROBLEMA #1: Métricas no se propagan
+        // ANTES: Pasaba bool[] a EvaluateDecisionWithContributors
+        // AHORA: Calcula contribuciones reales basadas en peso*convicción
+        // ============================================================================
+
+        // Paso 1: Calcular contribuciones reales basadas en peso*convicción
+        double contributions[5];
+        double totalContribution = 0.0;
+        int activeCount = 0;
+
+        for(int i = 0; i < 5; i++)
+        {
+            if(m_agents[i].hasVoted)
+            {
+                // Contribución = peso del agente * convicción del voto
+                double agentWeight = m_metaLearning.GetAgentWeight(i);
+                double agentConviction = m_agents[i].conviction;
+                contributions[i] = agentWeight * agentConviction;
+                totalContribution += contributions[i];
+                activeCount++;
+            }
+            else
+            {
+                contributions[i] = 0.0;
+            }
         }
-        double profit_share = 0.0;
-        if(contributors>0)
-            profit_share = (success ? 100.0 : -100.0) / (double)contributors;
-        
-        m_metaLearning.EvaluateDecisionWithContributors(success, profit_share, agentVoted);
-        
+
+        // Paso 2: Normalizar contribuciones para que sumen 1.0 (100%)
+        if(totalContribution > 0.0001)
+        {
+            for(int i = 0; i < 5; i++)
+            {
+                contributions[i] = contributions[i] / totalContribution;
+            }
+        }
+        else if(activeCount > 0)
+        {
+            // Si totalContribution es 0, distribuir uniformemente
+            for(int i = 0; i < 5; i++)
+            {
+                if(m_agents[i].hasVoted)
+                    contributions[i] = 1.0 / activeCount;
+                else
+                    contributions[i] = 0.0;
+            }
+        }
+
+        // Paso 3: Calcular profit/loss compartido
+        double totalPnL = success ? 100.0 : -100.0;
+
+        // Paso 4: Llamar a LearnFromResult con array double[] correcto
+        m_metaLearning.LearnFromResult(success, totalPnL, contributions, 5, "consensus", m_current_consensus_id);
+
+        // Log de métricas actualizadas
+        Print("=== MÉTRICAS ACTUALIZADAS ===");
+        Print("Success: ", success ? "YES" : "NO", " | PnL: ", DoubleToString(totalPnL, 2));
+        Print("Contribuciones normalizadas:");
+        for(int i = 0; i < 5; i++)
+        {
+            if(m_agents[i].hasVoted)
+            {
+                Print("  ", m_agents[i].indicatorName,
+                      ": ", DoubleToString(contributions[i] * 100, 1), "%",
+                      " (Peso: ", DoubleToString(m_metaLearning.GetAgentWeight(i), 2),
+                      " Conv: ", DoubleToString(m_agents[i].conviction, 2), ")");
+            }
+        }
+
         // Cada agente aprende del resultado
         for(int i = 0; i < 5; i++)
         {
@@ -1001,23 +1056,23 @@ public:
                 m_agents[i].LearnFromOutcome(success, m_agents, 5, m_metaLearning);
             }
         }
-        
+
         // Actualizar historial emocional
         m_emotionHistory[m_emotionIndex] = m_currentEmotion;
         m_emotionIndex = (m_emotionIndex + 1) % 24;
-        
+
         Print("NCN: Aprendizaje completado - Éxito: ", success ? "SÍ" : "NO");
         if(m_directionLocked)
         {
-            Print("  Dirección estaba bloqueada: ", 
+            Print("  Dirección estaba bloqueada: ",
                   (m_lockedDirection == VOTE_BUY ? "BUY" : "SELL"));
         }
-        
+
         // NUEVO: Imprimir actualización de performance - CORREGIDO
         Print("=== ACTUALIZACIÓN DE PERFORMANCE ===");
         for(int i = 0; i < 5; i++)
         {
-            Print(m_agents[i].indicatorName, 
+            Print(m_agents[i].indicatorName,
                   " - WinRate: ", DoubleToString(m_metaLearning.GetAgentWinRate(i) * 100, 1), "%",
                   " Nivel: ", m_metaLearning.GetAgentPrivilegeLevel(i));
         }
